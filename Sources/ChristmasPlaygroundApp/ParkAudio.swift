@@ -6,6 +6,15 @@ import QuartzCore
 @MainActor
 final class ParkAudio: NSObject {
     static let volumeChoices: [(String, Float)] = [("轻声（15%）", 0.15), ("轻柔（25%）", 0.25), ("清晰（40%）", 0.40)]
+    private static let cueLevels: [String: Float] = [
+        "carousel-start": 0.8,
+        "coaster-whoosh": 0.7,
+        "cups-click": 0.75,
+        "shop-bell": 0.8,
+        "shop-sparkle": 0.75,
+        "horse-step": 0.9,
+        "penguin-chirp": 0.8
+    ]
     private let defaults: UserDefaults
     private let silentOutput: Bool
     private var music: AVAudioPlayer?
@@ -25,6 +34,9 @@ final class ParkAudio: NSObject {
     private var cheerFade = Fade()
     private var ambienceFade = Fade()
     private var wantsAmbience: Bool
+    #if DEBUG
+    private var lastCue: String?
+    #endif
 
     private struct Fade {
         var gain: Float = 0
@@ -62,7 +74,7 @@ final class ParkAudio: NSObject {
             music = try Self.player("carousel.caf")
             cheer = try Self.player("coaster.caf")
             ambience = try Self.player("ambience.caf")
-            for name in ["carousel-start", "coaster-whoosh", "cups-click", "shop-bell", "shop-sparkle", "horse-step", "penguin-chirp"] {
+            for name in Self.cueLevels.keys {
                 cues[name] = try Self.player("\(name).caf")
             }
             music?.numberOfLoops = -1
@@ -93,7 +105,7 @@ final class ParkAudio: NSObject {
 
     func carousel(running: Bool) {
         wantsMusic = running
-        if running { playCue("carousel-start", multiplier: 0.45) }
+        if running { playCue("carousel-start") }
         refreshMusic()
     }
 
@@ -106,7 +118,7 @@ final class ParkAudio: NSObject {
         // Rapid toggles never stack voices or repeatedly retrigger screams.
         guard audible, now - lastCheer >= 3.5, let cheer else { return }
         lastCheer = now
-        playCue("coaster-whoosh", multiplier: 0.55)
+        playCue("coaster-whoosh")
         cheer.stop()
         cheer.currentTime = 0
         cheer.volume = 0
@@ -122,6 +134,7 @@ final class ParkAudio: NSObject {
         refreshMusic()
         refreshAmbience()
         silenceOrAdjustCheer()
+        refreshCues()
     }
 
     func setVolume(_ value: Float) {
@@ -131,13 +144,14 @@ final class ParkAudio: NSObject {
         refreshMusic()
         silenceOrAdjustCheer()
         refreshAmbience()
+        refreshCues()
     }
 
-    func playCupClick() { playCue("cups-click", multiplier: 0.35) }
-    func playShopBell() { playCue("shop-bell", multiplier: 0.45) }
-    func playShopSparkle() { playCue("shop-sparkle", multiplier: 0.4) }
-    func playHorseStep() { playCue("horse-step", multiplier: 0.4) }
-    func playPenguinChirp() { playCue("penguin-chirp", multiplier: 0.35) }
+    func playCupClick() { playCue("cups-click") }
+    func playShopBell() { playCue("shop-bell") }
+    func playShopSparkle() { playCue("shop-sparkle") }
+    func playHorseStep() { playCue("horse-step") }
+    func playPenguinChirp() { playCue("penguin-chirp") }
 
     var ambienceEnabled: Bool { wantsAmbience }
 
@@ -151,11 +165,13 @@ final class ParkAudio: NSObject {
         sceneVisible = value
         refreshMusic()
         refreshAmbience()
+        refreshCues()
         if !value { stopCheer() }
     }
 
     func setAwake(_ value: Bool) {
         awake = value
+        refreshCues()
         if value {
             refreshMusic()
             refreshAmbience()
@@ -194,18 +210,30 @@ final class ParkAudio: NSObject {
     }
 
     private func refreshAmbience() {
-        let gain = audible && wantsAmbience ? volume * 0.16 : 0
+        let gain = audible && wantsAmbience ? volume * 0.35 : 0
         ambienceFade.to(gain, over: gain > 0 ? 1.4 : 0.5)
         if gain > 0, ambience?.isPlaying == false { ambience?.play() }
         startTimer()
     }
 
-    private func playCue(_ name: String, multiplier: Float) {
-        guard audible, let player = cues[name] else { return }
-        player.stop()
+    private func playCue(_ name: String) {
+        guard audible, let player = cues[name], let level = Self.cueLevels[name] else { return }
         player.currentTime = 0
-        player.volume = silentOutput ? 0 : volume * multiplier
-        player.play()
+        player.volume = silentOutput ? 0 : volume * level
+        guard player.play() else {
+            NSLog("Unable to play park cue: %@", name)
+            return
+        }
+        #if DEBUG
+        lastCue = name
+        #endif
+    }
+
+    private func refreshCues() {
+        for (name, player) in cues {
+            if !audible { player.stop() }
+            player.volume = silentOutput || !audible ? 0 : volume * (Self.cueLevels[name] ?? 0)
+        }
     }
 
     private func silenceOrAdjustCheer() {
@@ -267,9 +295,40 @@ extension ParkAudio {
         precondition(audio.music!.numberOfLoops == -1 && audio.cheer!.numberOfLoops == 0)
         precondition(audio.ambience!.numberOfLoops == -1 && audio.cues.count == 7)
         precondition(!audio.ambienceEnabled)
+        for (name, player) in audio.cues {
+            let file = try! AVAudioFile(forReading: player.url!)
+            let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))!
+            try! file.read(into: buffer)
+            let samples = buffer.floatChannelData![0]
+            var peak: Float = 0
+            for frame in 0..<Int(buffer.frameLength) { peak = max(peak, abs(samples[frame])) }
+            precondition(peak > 0.35 && peak < 0.8, "Cue level out of range: \(name)")
+            precondition(player.play(), "Unable to start playback: \(name)")
+            player.stop()
+        }
         precondition(audio.musicFade.gain == 0 && audio.cheerFade.gain == 0)
         let park = Park(audio: audio)
+        for (ride, cue) in [(Ride.cups, "cups-click"), (.ice, "penguin-chirp"), (.sleigh, "horse-step")] {
+            audio.lastCue = nil
+            park.press(ride.center)
+            precondition(audio.lastCue == cue, "Missing click cue: \(cue)")
+            audio.setMuted(true)
+            audio.lastCue = nil
+            park.press(ride.center)
+            precondition(audio.lastCue == nil && audio.cues[cue]!.volume == 0)
+            audio.setMuted(false)
+        }
+        for ride in [Ride.bakery, .hut] {
+            park.press(ride.center)
+            precondition(audio.lastCue == "shop-bell")
+            park.advance(0.5)
+            park.press(park.shop.scenePoint(forProduct: 0))
+            precondition(audio.lastCue == "shop-sparkle")
+            park.shop.close()
+            park.advance(0.5)
+        }
         park.press(Ride.carousel.center)
+        precondition(audio.lastCue == "carousel-start")
         audio.advance(1.2)
         precondition(abs(audio.musicFade.gain - 0.25) < 0.001)
         park.press(Ride.carousel.center)
@@ -287,6 +346,7 @@ extension ParkAudio {
         precondition(abs(audio.musicFade.gain - 0.25) < 0.001 && audio.lastCheer == -Double.infinity)
         let rail = CGPoint(x: 970, y: 470)
         park.press(rail)
+        precondition(audio.lastCue == "coaster-whoosh")
         audio.advance(0.2)
         precondition(audio.lastCheer.isFinite && audio.cheerFade.gain > 0)
         let trigger = audio.lastCheer
